@@ -12,6 +12,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 swiftc -O -swift-version 5 \
   -target arm64-apple-macos14.0 \
   -framework AppKit -framework Carbon -framework ServiceManagement \
+  -import-objc-header Sources/CGVirtualDisplay.h \
   -o "$APP/Contents/MacOS/MonitorSwitch" \
   Sources/*.swift
 

@@ -34,6 +34,28 @@ struct SavedLayout: Codable {
     let originY: Int32
 }
 
+extension SavedLayout {
+    init(mode: CGDisplayMode, origin: CGPoint = .zero) {
+        self.init(width: mode.width, height: mode.height,
+                  pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight,
+                  refresh: mode.refreshRate,
+                  originX: Int32(origin.x), originY: Int32(origin.y))
+    }
+
+    /// 위치는 그대로 두고 해상도만 other의 것으로 바꾼 값
+    func withMode(of other: SavedLayout) -> SavedLayout {
+        SavedLayout(width: other.width, height: other.height,
+                    pixelWidth: other.pixelWidth, pixelHeight: other.pixelHeight,
+                    refresh: other.refresh, originX: originX, originY: originY)
+    }
+
+    func matches(_ m: CGDisplayMode) -> Bool {
+        m.width == width && m.height == height &&
+            m.pixelWidth == pixelWidth && m.pixelHeight == pixelHeight &&
+            abs(m.refreshRate - refresh) < 0.5
+    }
+}
+
 enum DisplayError: Error, CustomStringConvertible {
     case apiUnavailable
     case lastDisplay
@@ -175,6 +197,22 @@ final class DisplayManager {
         restoreLayout(for: id, retries: 6)
     }
 
+    /// 껐다 켜서 macOS가 모니터 설정(오버라이드 파일 등)을 다시 읽게 함.
+    /// 켜진 화면이 이것 하나뿐이면 끌 수 없으므로 false. 해상도·위치 복원이 끝난 뒤(최대 5초) completion
+    func reconnect(_ id: CGDirectDisplayID, completion: @escaping (Bool) -> Void) {
+        do { try disable(id) } catch { completion(false); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self else { return }
+            do { try self.enable(id) } catch { completion(false); return }
+            let deadline = Date().addingTimeInterval(5)
+            func finish() {
+                if self.pendingRestores == 0 || Date() >= deadline { completion(true) }
+                else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { finish() } }
+            }
+            finish()
+        }
+    }
+
     /// 이 앱이 꺼둔 모든 디스플레이를 다시 켬
     @discardableResult
     func enableAll() -> [String] {
@@ -202,14 +240,7 @@ final class DisplayManager {
     // MARK: - 해상도 / 위치 저장·복원
 
     private func saveLayout(for id: CGDirectDisplayID) {
-        guard let mode = CGDisplayCopyDisplayMode(id) else { return }
-        let bounds = CGDisplayBounds(id)
-        let layout = SavedLayout(
-            width: mode.width, height: mode.height,
-            pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight,
-            refresh: mode.refreshRate,
-            originX: Int32(bounds.origin.x), originY: Int32(bounds.origin.y)
-        )
+        guard let layout = layout(of: id) else { return }
         if let data = try? JSONEncoder().encode(layout) {
             defaults.set(data, forKey: layoutKeyPrefix + key(for: id))
         }
@@ -220,29 +251,36 @@ final class DisplayManager {
         return try? JSONDecoder().decode(SavedLayout.self, from: data)
     }
 
-    private func key(for id: CGDirectDisplayID) -> String {
+    /// 모니터별 저장 키 (EDID 기반이라 ID가 바뀌어도 같은 모니터면 같음)
+    static func key(for id: CGDirectDisplayID) -> String {
         let i = DisplayIdentity(id: id)
         return "\(i.vendor)-\(i.model)-\(i.serial)"
     }
 
+    private func key(for id: CGDirectDisplayID) -> String { Self.key(for: id) }
+
+    /// 끄기 직전 위치로 되돌림. 해상도는 선호 해상도가 있으면 그것을 씀
+    /// (끈 사이에 사용자가 해상도를 바꿨어도 한 곳의 값만 따르도록)
     private func restoreLayout(for id: CGDirectDisplayID, retries: Int) {
-        guard let saved = savedLayout(for: id) else { return }
+        guard var saved = savedLayout(for: id) else { return }
+        if let pref = Resolution.shared.preferred(for: id) { saved = saved.withMode(of: pref) }
+        restoreLayout(saved, to: id, retries: retries)
+    }
+
+    private func restoreLayout(_ saved: SavedLayout, to id: CGDirectDisplayID, retries: Int) {
         if applyLayout(saved, to: id) || retries <= 0 { return }
-        scheduleRetry { [weak self] in self?.restoreLayout(for: id, retries: retries - 1) }
+        scheduleRetry { [weak self] in self?.restoreLayout(saved, to: id, retries: retries - 1) }
     }
 
     private func layout(of id: CGDirectDisplayID) -> SavedLayout? {
         guard let mode = CGDisplayCopyDisplayMode(id) else { return nil }
-        let b = CGDisplayBounds(id)
-        return SavedLayout(width: mode.width, height: mode.height,
-                           pixelWidth: mode.pixelWidth, pixelHeight: mode.pixelHeight,
-                           refresh: mode.refreshRate,
-                           originX: Int32(b.origin.x), originY: Int32(b.origin.y))
+        return SavedLayout(mode: mode, origin: CGDisplayBounds(id).origin)
     }
 
     private func snapshotModes(except id: CGDirectDisplayID) -> [CGDirectDisplayID: SavedLayout] {
         var result: [CGDirectDisplayID: SavedLayout] = [:]
-        for other in activeDisplayIDs() where other != id {
+        // 가상 HiDPI 디스플레이는 곧 사라질 수 있고 해상도는 따로 관리하므로 제외
+        for other in activeDisplayIDs() where other != id && !VirtualHiDPI.isVirtual(other) {
             result[other] = layout(of: other)
         }
         return result
@@ -269,11 +307,7 @@ final class DisplayManager {
     func applyLayout(_ saved: SavedLayout, to id: CGDirectDisplayID, includeOrigin: Bool = true) -> Bool {
         guard isActive(id), let current = CGDisplayCopyDisplayMode(id) else { return false }
 
-        let modeMatches: (CGDisplayMode) -> Bool = { m in
-            m.width == saved.width && m.height == saved.height &&
-                m.pixelWidth == saved.pixelWidth && m.pixelHeight == saved.pixelHeight &&
-                abs(m.refreshRate - saved.refresh) < 0.5
-        }
+        let modeMatches = saved.matches
         let bounds = CGDisplayBounds(id)
         let originMatches = !includeOrigin ||
             (Int32(bounds.origin.x) == saved.originX && Int32(bounds.origin.y) == saved.originY)

@@ -36,7 +36,7 @@ final class SubMonitor {
     /// 처음 실행 시: 메인이 아닌 모니터를 자동 지정 (이름에 C27이 있으면 우선)
     func autoChooseIfNeeded() {
         guard identity == nil else { return }
-        let candidates = dm.onlineDisplays().filter { !$0.isMain && $0.isActive }
+        let candidates = dm.onlineDisplays().filter { !$0.isMain && $0.isActive && !VirtualHiDPI.isVirtual($0.id) }
         if let pick = candidates.first(where: { $0.name.contains("C27") }) ?? candidates.first {
             choose(pick)
         }
@@ -52,13 +52,15 @@ final class SubMonitor {
         return lastID
     }
 
+    /// 화면을 보여주고 있는지. 가상 HiDPI 디스플레이의 미러로 쓰는 중이면 활성 목록엔 없지만 켜진 것으로 봄
     var isActive: Bool {
         guard let id = resolveID() else { return false }
-        return dm.isActive(id)
+        return dm.isActive(id) || CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay
     }
 
     func turnOff() throws {
         guard let id = resolveID() else { return }
+        VirtualHiDPI.shared.detach() // 미러 상태에선 끌 수 없으니 먼저 실제 모니터로 되돌림
         try dm.disable(id)
     }
 

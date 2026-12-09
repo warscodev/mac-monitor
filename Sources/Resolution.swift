@@ -16,9 +16,10 @@ final class Resolution {
     private let defaults = UserDefaults.standard
     private let dm = DisplayManager.shared
 
-    private func key(_ id: CGDirectDisplayID) -> String {
-        let i = DisplayIdentity(id: id)
-        return "preferred.\(i.vendor)-\(i.model)-\(i.serial)"
+    private func key(_ id: CGDirectDisplayID) -> String { "preferred." + DisplayManager.key(for: id) }
+
+    private func store(_ mode: CGDisplayMode, for id: CGDirectDisplayID) {
+        if let data = try? JSONEncoder().encode(SavedLayout(mode: mode)) { defaults.set(data, forKey: key(id)) }
     }
 
     /// 메뉴에 보여줄 해상도 목록: 크기별로 주사율이 가장 높은 것 하나씩, 큰 해상도부터.
@@ -36,8 +37,10 @@ final class Resolution {
             let k = "\(cur.width)x\(cur.height)x\(cur.pixelWidth > cur.width ? 2 : 1)"
             best[k] = best[k] ?? cur
         }
-        // 흐릿한 1x 축소 모드는 숨기고, HiDPI 모드 + 네이티브(가장 큰 1x) + 현재 모드만 표시
-        let nativeWidth = best.values.filter { $0.pixelWidth == $0.width }.map(\.width).max() ?? 0
+        // 흐릿한 1x 축소 모드는 숨기고, HiDPI 모드 + 네이티브(가장 큰 1x) + 현재 모드만 표시.
+        // 가상 HiDPI 디스플레이는 HiDPI 모드만 (1x는 글자가 너무 작아 쓸 일이 없음)
+        let nativeWidth = VirtualHiDPI.isVirtual(id) ? -1
+            : best.values.filter { $0.pixelWidth == $0.width }.map(\.width).max() ?? 0
         let current = CGDisplayCopyDisplayMode(id)
         let shown = best.values.filter { m in
             m.pixelWidth > m.width || m.width == nativeWidth || (current.map { Self.same($0, m) } ?? false)
@@ -55,23 +58,31 @@ final class Resolution {
     /// 사용자가 메뉴에서 고른 해상도: 적용하고 선호값으로 저장
     @discardableResult
     func choose(_ option: ResolutionOption, on id: CGDirectDisplayID) -> Bool {
-        let m = option.mode
-        let saved = SavedLayout(width: m.width, height: m.height,
-                                pixelWidth: m.pixelWidth, pixelHeight: m.pixelHeight,
-                                refresh: m.refreshRate, originX: 0, originY: 0)
-        if let data = try? JSONEncoder().encode(saved) { defaults.set(data, forKey: key(id)) }
-        return apply(m, to: id)
+        store(option.mode, for: id)
+        return apply(option.mode, to: id)
     }
 
     /// 선호값이 없는 모니터는 지금 쓰는 해상도를 선호값으로 삼음 (첫 실행 시)
     func adoptCurrentIfNone() {
         for id in dm.activeDisplayIDs() where preferred(for: id) == nil {
-            guard let m = CGDisplayCopyDisplayMode(id) else { continue }
-            let saved = SavedLayout(width: m.width, height: m.height,
-                                    pixelWidth: m.pixelWidth, pixelHeight: m.pixelHeight,
-                                    refresh: m.refreshRate, originX: 0, originY: 0)
-            if let data = try? JSONEncoder().encode(saved) { defaults.set(data, forKey: key(id)) }
+            if let m = CGDisplayCopyDisplayMode(id) { store(m, for: id) }
         }
+    }
+
+    /// 지금 해상도가 선호값과 다르면 지금 것을 선호값으로 저장.
+    /// 시스템 설정 등에서 사용자가 직접 바꾼 것으로 판단될 때만 부름 (연결·잠자기 직후엔 부르지 않음)
+    func adoptCurrent() {
+        for id in dm.activeDisplayIDs() {
+            guard let m = CGDisplayCopyDisplayMode(id) else { continue }
+            if let pref = preferred(for: id), pref.matches(m) { continue }
+            store(m, for: id)
+            NSLog("MonitorSwitch: 선호 해상도 갱신 \(DisplayManager.name(for: id)) → \(m.width)x\(m.height) (\(m.pixelWidth)x\(m.pixelHeight)) @\(Int(m.refreshRate.rounded()))Hz")
+        }
+    }
+
+    func setPreferredIfNone(_ layout: SavedLayout, for id: CGDirectDisplayID) {
+        guard preferred(for: id) == nil, let data = try? JSONEncoder().encode(layout) else { return }
+        defaults.set(data, forKey: key(id))
     }
 
     func preferred(for id: CGDirectDisplayID) -> SavedLayout? {
