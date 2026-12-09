@@ -75,6 +75,18 @@ final class DisplayManager {
 
     var isAvailable: Bool { configureEnabled != nil }
 
+    /// 아직 끝나지 않은 해상도·위치 복원 재시도 수 (앱 종료 시 기다리는 데 씀)
+    private(set) var pendingRestores = 0
+
+    /// 0.5초 뒤 work 실행. 그 사이엔 pendingRestores에 잡혀 있음
+    private func scheduleRetry(_ work: @escaping () -> Void) {
+        pendingRestores += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.pendingRestores -= 1
+            work()
+        }
+    }
+
     // MARK: - 조회
 
     func onlineDisplays() -> [DisplayInfo] {
@@ -147,6 +159,13 @@ final class DisplayManager {
 
     func enable(_ id: CGDirectDisplayID) throws {
         if !isActive(id) {
+            // 시스템이 더 이상 모르는 ID(포트 변경·분리 등으로 바뀜)는 켤 수 없으니 목록에서만 뺌.
+            // 꺼진 모니터는 온라인 목록에선 사라지지만 EDID 정보는 남아 있어서, 모르는 ID만 0xFFFFFFFF가 나옴.
+            // 그 모니터는 케이블을 다시 꽂으면 돌아옴
+            guard CGDisplayVendorNumber(id) != UInt32.max else {
+                disabledIDs = disabledIDs.filter { $0 != id }
+                return
+            }
             let others = snapshotModes(except: id)
             try setEnabled(id, true)
             restoreModes(others, retries: 6)
@@ -209,9 +228,7 @@ final class DisplayManager {
     private func restoreLayout(for id: CGDirectDisplayID, retries: Int) {
         guard let saved = savedLayout(for: id) else { return }
         if applyLayout(saved, to: id) || retries <= 0 { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.restoreLayout(for: id, retries: retries - 1)
-        }
+        scheduleRetry { [weak self] in self?.restoreLayout(for: id, retries: retries - 1) }
     }
 
     private func layout(of id: CGDirectDisplayID) -> SavedLayout? {
@@ -243,9 +260,7 @@ final class DisplayManager {
             Thread.sleep(forTimeInterval: 0.5)
             restoreModes(pending, retries: retries - 1)
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.restoreModes(pending, retries: retries - 1)
-            }
+            scheduleRetry { [weak self] in self?.restoreModes(pending, retries: retries - 1) }
         }
     }
 

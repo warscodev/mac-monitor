@@ -31,22 +31,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self, selector: #selector(didWake),
             name: NSWorkspace.didWakeNotification, object: nil)
 
-        // 지난번에 "메인만" 상태로 끝났다면 그대로 이어감
+        // 지난번에 "메인만" 상태로 끝났다면 그대로 이어감.
+        // 로그인 직후엔 서브모니터가 늦게 붙을 수 있어서, 잠시 동안은 나타나는 즉시 다시 끔
         if sub.wantsMainOnly {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.applyWantedMode() }
+            mainOnlyGraceUntil = Date().addingTimeInterval(20)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.reapplyMainOnlyIfNeeded() }
         }
         updateIcon()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // 앱이 꺼지면 서브모니터가 "사라진" 채로 남지 않도록 복구 (모드 기억은 유지).
+        // 해상도·위치 복원은 몇 번 재시도하므로 끝날 때까지 (최대 4초) 종료를 미룸
+        guard !dm.disabledIDs.isEmpty else { return .terminateNow }
+        dm.enableAll()
+        let deadline = Date().addingTimeInterval(4)
+        func finishWhenRestored() {
+            if dm.pendingRestores == 0 || Date() >= deadline {
+                sender.reply(toApplicationShouldTerminate: true)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { finishWhenRestored() }
+            }
+        }
+        finishWhenRestored()
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
-        // 앱이 꺼지면 서브모니터가 "사라진" 채로 남지 않도록 복구 (모드 기억은 유지)
+        // 위에서 이미 복구했으면 아무것도 하지 않음 (남은 게 있을 때만 안전망)
         dm.enableAll()
     }
 
     // MARK: - 동작
 
     private func toggleMode() {
-        sub.wantsMainOnly.toggle()
+        // 저장된 모드가 아니라 실제 화면 상태를 기준으로 뒤집음
+        // (케이블 재연결 등으로 둘이 어긋나 있어도 한 번에 전환되도록)
+        sub.wantsMainOnly = sub.isActive
         applyWantedMode()
     }
 
@@ -83,12 +104,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private var knownActive = Set<CGDirectDisplayID>()
+    /// 이 시각 전까지는 서브모니터가 나타나면 "메인만" 모드를 다시 적용 (앱 시작·잠자기 직후)
+    private var mainOnlyGraceUntil = Date.distantPast
+
+    private func reapplyMainOnlyIfNeeded() {
+        guard sub.wantsMainOnly, sub.isActive else { return }
+        applyWantedMode()
+    }
 
     @objc private func screensChanged() {
         // 새로 나타난 모니터(케이블 재연결, 전원 켬 등)는 선호 해상도로 맞춤
         let now = Set(dm.activeDisplayIDs())
         if !now.subtracting(knownActive).isEmpty {
+            sub.autoChooseIfNeeded() // 첫 실행 때 서브가 늦게 붙은 경우
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { Resolution.shared.enforceAll() }
+            if Date() < mainOnlyGraceUntil {
+                // 해상도 맞춤이 먼저 끝나도록 조금 더 기다렸다가 끔
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.reapplyMainOnlyIfNeeded() }
+            }
         }
         knownActive = now
         updateIcon()
@@ -96,11 +129,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func didWake() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { Resolution.shared.enforceAll() }
-        // 잠자기 후 macOS가 서브모니터를 다시 살려놓는 경우 대비
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            guard let self, self.sub.wantsMainOnly, self.sub.isActive else { return }
-            self.applyWantedMode()
-        }
+        // 잠자기 후 macOS가 서브모니터를 다시 살려놓는 경우 대비 (늦게 살아나도 잡도록 잠시 지켜봄)
+        if sub.wantsMainOnly { mainOnlyGraceUntil = Date().addingTimeInterval(10) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.reapplyMainOnlyIfNeeded() }
     }
 
     // MARK: - 메뉴
