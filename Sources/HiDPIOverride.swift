@@ -34,10 +34,14 @@ enum HiDPIOverride {
         }
     }
 
+    /// 화면 공유 때 macOS가 만드는 가상 디스플레이의 vendor ID ('aapl'). 실제 Apple 모니터는 0x610이라 겹치지 않음
+    private static let appleVirtualVendor: UInt32 = 0x6161_706C
+
     /// 이 앱이 HiDPI를 챙겨줄 대상: 활성 상태의 실제 모니터 중 쓸 만한 HiDPI가 없는 것
     static func displaysNeedingHiDPI() -> [CGDirectDisplayID] {
         DisplayManager.shared.activeDisplayIDs().filter {
-            !VirtualHiDPI.isVirtual($0) && CGDisplayIsBuiltin($0) == 0 && !hasUsableHiDPI($0)
+            !VirtualHiDPI.isVirtual($0) && CGDisplayVendorNumber($0) != appleVirtualVendor
+                && CGDisplayIsBuiltin($0) == 0 && !hasUsableHiDPI($0)
         }
     }
 

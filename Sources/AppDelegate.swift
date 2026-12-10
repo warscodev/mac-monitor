@@ -365,7 +365,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             && (d.isActive || CGDisplayMirrorsDisplay(d.id) != kCGNullDirectDisplay) {
             let name = d.isActive ? d.name : sub.name
             let title = name + (d.isMain ? "  (주 디스플레이)" : "")
-            let mi = NSMenuItem(title: title, action: #selector(menuChoose(_:)), keyEquivalent: "")
+            // 주 디스플레이는 서브로 쓸 수 없으므로 흐리게 표시만 함
+            let mi = NSMenuItem(title: title, action: d.isMain ? nil : #selector(menuChoose(_:)), keyEquivalent: "")
             mi.target = self
             mi.representedObject = NSNumber(value: d.id)
             mi.state = d.id == currentID ? .on : .off
@@ -416,7 +417,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func menuChoose(_ sender: NSMenuItem) {
         guard let num = sender.representedObject as? NSNumber,
               let d = dm.onlineDisplays().first(where: { $0.id == num.uint32Value }) else { return }
-        sub.choose(d)
+        markSystemChange() // 이전 서브가 다시 켜지면서 생기는 해상도 변화는 선호값으로 삼지 않음
+        do { try sub.switchTo(d) } catch { showError("\(error)") }
         scheduleEnsureHiDPI(after: 0) // 이전 서브에 붙어 있던 가상 디스플레이를 새 서브로 옮김
         updateIcon()
     }

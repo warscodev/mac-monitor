@@ -27,10 +27,22 @@ final class SubMonitor {
         set { defaults.set(newValue, forKey: "mode.mainOnly") }
     }
 
-    func choose(_ display: DisplayInfo) {
+    private func choose(_ display: DisplayInfo) {
         identity = display.identity
         lastID = display.id
         name = display.name
+    }
+
+    /// 사용자가 다른 모니터를 서브로 지정. 이전 서브가 꺼져 있으면 먼저 다시 켜고 듀얼 모드로 둠
+    /// (그냥 바꾸면 이전 서브는 꺼진 채 남고, 잠자기에서 깰 때 새 서브가 갑자기 꺼짐)
+    func switchTo(_ display: DisplayInfo) throws {
+        guard display.id != CGMainDisplayID() else { throw DisplayError.mainAsSub }
+        // ID는 다른 모니터가 물려받을 수 있으므로 식별자까지 같아야 이미 지정된 것으로 봄
+        guard display.id != resolveID() || display.identity != identity else { return }
+        let errors = dm.enableAll()
+        guard errors.isEmpty else { throw DisplayError.restoreFailed(errors.joined(separator: "\n")) }
+        wantsMainOnly = false
+        choose(display)
     }
 
     /// 처음 실행 시: 메인이 아닌 모니터를 자동 지정 (이름에 C27이 있으면 우선)
@@ -55,7 +67,9 @@ final class SubMonitor {
     /// 화면을 보여주고 있는지. 가상 HiDPI 디스플레이의 미러로 쓰는 중이면 활성 목록엔 없지만 켜진 것으로 봄
     var isActive: Bool {
         guard let id = resolveID() else { return false }
-        return dm.isActive(id) || CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay
+        if dm.isActive(id) { return true }
+        let master = CGDisplayMirrorsDisplay(id)
+        return master != kCGNullDirectDisplay && master != UInt32.max // 시스템이 모르는 ID면 0xFFFFFFFF가 나옴
     }
 
     func turnOff() throws {

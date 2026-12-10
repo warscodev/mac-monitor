@@ -59,12 +59,16 @@ extension SavedLayout {
 enum DisplayError: Error, CustomStringConvertible {
     case apiUnavailable
     case lastDisplay
+    case mainAsSub
+    case restoreFailed(String)
     case cgError(String, CGError)
 
     var description: String {
         switch self {
         case .apiUnavailable: return "디스플레이 제어 API를 찾을 수 없음 (macOS 변경 가능성)"
         case .lastDisplay: return "켜져 있는 디스플레이가 하나뿐이라 끌 수 없음"
+        case .mainAsSub: return "주 디스플레이는 서브모니터로 지정할 수 없음"
+        case let .restoreFailed(detail): return "꺼 둔 모니터를 다시 켜지 못해 서브모니터를 바꾸지 않음\n\(detail)"
         case let .cgError(step, err): return "\(step) 실패 (CGError \(err.rawValue))"
         }
     }
