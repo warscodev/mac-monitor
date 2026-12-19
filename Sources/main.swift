@@ -1,7 +1,7 @@
 import AppKit
 
 // 인자가 있으면 CLI 모드 (테스트·비상 복구용), 없으면 메뉴바 앱
-//   MonitorSwitch list | modes | off | on | enable-all | test | hidpi-plist [id] | install-hidpi [id]
+//   MonitorSwitch list | modes | off | on | enable-all | test | set-main [id] | render-preview [폴더] | hidpi-plist [id] | install-hidpi [id]
 let args = Array(CommandLine.arguments.dropFirst())
 
 func runCLI(_ args: [String]) -> Int32 {
@@ -16,7 +16,7 @@ func runCLI(_ args: [String]) -> Int32 {
             let b = CGDisplayBounds(d.id)
             print("  id=\(d.id) \(d.name) main=\(d.isMain) active=\(d.isActive) \(m) origin=(\(Int(b.origin.x)),\(Int(b.origin.y)))")
         }
-        print("  서브=\(sub.name) id=\(sub.resolveID().map(String.init) ?? "-") active=\(sub.isActive) 저장된꺼짐=\(dm.disabledIDs)")
+        print("  끌모니터=\(sub.name) id=\(sub.resolveID().map(String.init) ?? "-") active=\(sub.isActive) 저장된꺼짐=\(dm.disabledIDs)")
     }
 
     do {
@@ -42,6 +42,18 @@ func runCLI(_ args: [String]) -> Int32 {
             RunLoop.main.run(until: Date().addingTimeInterval(4))
             errs.forEach { print("오류: \($0)") }
             printState()
+        case "set-main":
+            // id를 주 디스플레이로. id가 없으면 ⌃⌥⌘P와 같음 (커서 있는 모니터, 이미 주면 다음 모니터)
+            guard let id = args.count > 1 ? CGDirectDisplayID(args[1]) : dm.displayToMakeMain() else {
+                print("바꿀 모니터가 없음"); return 1
+            }
+            print("주 디스플레이 → \(DisplayManager.name(for: id)) (id=\(id))")
+            try dm.setMain(id)
+            RunLoop.main.run(until: Date().addingTimeInterval(1))
+            printState()
+        case "render-preview":
+            // 개발용: 메뉴 배치도·메뉴바 아이콘을 PNG로 저장 (기본: 현재 폴더)
+            MenuPreview.render(to: args.count > 1 ? args[1] : ".").forEach { print($0) }
         case "hidpi-plist":
             // 설치하지 않고 만들어질 오버라이드 파일 내용만 출력 (기본: 서브모니터)
             let id = args.count > 1 ? CGDirectDisplayID(args[1])! : sub.resolveID()!
@@ -83,7 +95,7 @@ func runCLI(_ args: [String]) -> Int32 {
             RunLoop.main.run(until: Date().addingTimeInterval(4))
             print("[on]"); printState()
         default:
-            print("사용법: MonitorSwitch [list|modes|off|on|enable-all|test|hidpi-plist [id]|install-hidpi [id]]")
+            print("사용법: MonitorSwitch [list|modes|off|on|enable-all|test|set-main [id]|render-preview [폴더]|hidpi-plist [id]|install-hidpi [id]]")
             return 2
         }
     } catch {

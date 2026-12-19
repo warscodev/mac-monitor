@@ -95,10 +95,10 @@ enum HiDPIOverride {
         case noNativeMode, writeFailed(String), cancelled, failed(String)
         var description: String {
             switch self {
-            case .noNativeMode: return "모니터 해상도 정보를 읽지 못함"
-            case let .writeFailed(m): return "임시 파일 저장 실패: \(m)"
-            case .cancelled: return "취소됨"
-            case let .failed(m): return "설치 실패: \(m)"
+            case .noNativeMode: return "디스플레이 해상도 정보를 읽지 못했습니다."
+            case let .writeFailed(m): return "임시 파일을 저장하지 못했습니다. \(m)"
+            case .cancelled: return "취소했습니다."
+            case let .failed(m): return "설치하지 못했습니다. \(m)"
             }
         }
     }

@@ -32,6 +32,13 @@ struct SavedLayout: Codable {
     let refresh: Double
     let originX: Int32
     let originY: Int32
+    /// 위치는 화면 좌표(주 디스플레이 = (0,0))라 주 디스플레이가 바뀌면 어긋남.
+    /// 그래서 켜져 있던 다른 모니터(기준 모니터)에서 떨어진 거리도 함께 저장
+    var anchorKey: String? = nil
+    var anchorDX: Int32? = nil
+    var anchorDY: Int32? = nil
+    /// 끄기 직전에 주 디스플레이였는지 (다시 켤 때 주 디스플레이로 되돌림)
+    var wasMain: Bool? = nil
 }
 
 extension SavedLayout {
@@ -46,7 +53,15 @@ extension SavedLayout {
     func withMode(of other: SavedLayout) -> SavedLayout {
         SavedLayout(width: other.width, height: other.height,
                     pixelWidth: other.pixelWidth, pixelHeight: other.pixelHeight,
-                    refresh: other.refresh, originX: originX, originY: originY)
+                    refresh: other.refresh, originX: originX, originY: originY,
+                    anchorKey: anchorKey, anchorDX: anchorDX, anchorDY: anchorDY, wasMain: wasMain)
+    }
+
+    /// 위치만 바꾼 값
+    func withOrigin(x: Int32, y: Int32) -> SavedLayout {
+        SavedLayout(width: width, height: height, pixelWidth: pixelWidth, pixelHeight: pixelHeight,
+                    refresh: refresh, originX: x, originY: y,
+                    anchorKey: anchorKey, anchorDX: anchorDX, anchorDY: anchorDY, wasMain: wasMain)
     }
 
     func matches(_ m: CGDisplayMode) -> Bool {
@@ -59,17 +74,17 @@ extension SavedLayout {
 enum DisplayError: Error, CustomStringConvertible {
     case apiUnavailable
     case lastDisplay
-    case mainAsSub
+    case notActive
     case restoreFailed(String)
     case cgError(String, CGError)
 
     var description: String {
         switch self {
-        case .apiUnavailable: return "디스플레이 제어 API를 찾을 수 없음 (macOS 변경 가능성)"
-        case .lastDisplay: return "켜져 있는 디스플레이가 하나뿐이라 끌 수 없음"
-        case .mainAsSub: return "주 디스플레이는 서브모니터로 지정할 수 없음"
-        case let .restoreFailed(detail): return "꺼 둔 모니터를 다시 켜지 못해 서브모니터를 바꾸지 않음\n\(detail)"
-        case let .cgError(step, err): return "\(step) 실패 (CGError \(err.rawValue))"
+        case .apiUnavailable: return "이 macOS에서는 디스플레이를 끄고 켤 수 없습니다. macOS 업데이트로 내부 기능이 바뀌었을 수 있습니다."
+        case .lastDisplay: return "켜진 디스플레이가 하나뿐이라 끌 수 없습니다."
+        case .notActive: return "꺼진 디스플레이는 주 디스플레이로 설정할 수 없습니다."
+        case let .restoreFailed(detail): return "꺼 둔 디스플레이를 다시 켜지 못해서 대상을 바꾸지 않았습니다.\n\(detail)"
+        case let .cgError(step, err): return "\(step) 중 오류가 발생했습니다. (CGError \(err.rawValue))"
         }
     }
 }
@@ -227,24 +242,78 @@ final class DisplayManager {
         return errors
     }
 
+    // MARK: - 주 디스플레이
+
+    /// 화면을 직접 보여주는 모니터들 (미러로 쓰이는 실제 모니터는 빼고, 가상 HiDPI 디스플레이는 포함)
+    func arrangedDisplayIDs() -> [CGDirectDisplayID] {
+        activeDisplayIDs().filter { CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }
+    }
+
+    /// id를 주 디스플레이로 만듦. 주 디스플레이는 화면 좌표 (0,0)에 있는 모니터이므로
+    /// 모든 모니터를 같은 만큼 옮겨 id를 (0,0)에 둠 → 모니터끼리의 배치는 그대로
+    func setMain(_ id: CGDirectDisplayID) throws {
+        let displays = arrangedDisplayIDs()
+        guard displays.contains(id) else { throw DisplayError.notActive }
+        let shift = CGDisplayBounds(id).origin
+        if CGMainDisplayID() == id && shift == .zero { return }
+
+        var config: CGDisplayConfigRef?
+        let begin = CGBeginDisplayConfiguration(&config)
+        guard begin == .success else { throw DisplayError.cgError("설정을 준비하는", begin) }
+        for other in displays {
+            let o = CGDisplayBounds(other).origin
+            CGConfigureDisplayOrigin(config, other, Int32(o.x - shift.x), Int32(o.y - shift.y))
+        }
+        let done = CGCompleteDisplayConfiguration(config, .permanently)
+        guard done == .success else { throw DisplayError.cgError("주 디스플레이를 바꾸는", done) }
+    }
+
+    /// 단축키용: 커서가 있는 모니터. 그게 이미 주 디스플레이면 그다음 모니터 (두 대면 서로 맞바꿈).
+    /// 바꿀 모니터가 없으면 nil
+    func displayToMakeMain(cursor: CGPoint? = CGEvent(source: nil)?.location) -> CGDirectDisplayID? {
+        // 순서가 매번 같도록 왼쪽 → 오른쪽, 위 → 아래로 정렬 (모두 같이 옮겨지므로 바꾼 뒤에도 순서 유지)
+        let displays = arrangedDisplayIDs().sorted {
+            let a = CGDisplayBounds($0).origin, b = CGDisplayBounds($1).origin
+            return (a.x, a.y) < (b.x, b.y)
+        }
+        guard displays.count > 1 else { return nil }
+        let main = CGMainDisplayID()
+        if let cursor, let under = displays.first(where: { CGDisplayBounds($0).contains(cursor) }), under != main {
+            return under
+        }
+        let i = displays.firstIndex(of: main) ?? -1
+        return displays[(i + 1) % displays.count]
+    }
+
     private func setEnabled(_ id: CGDirectDisplayID, _ enabled: Bool) throws {
         guard let configureEnabled else { throw DisplayError.apiUnavailable }
         var config: CGDisplayConfigRef?
         let begin = CGBeginDisplayConfiguration(&config)
-        guard begin == .success else { throw DisplayError.cgError("구성 시작", begin) }
+        guard begin == .success else { throw DisplayError.cgError("설정을 준비하는", begin) }
         let err = configureEnabled(config, id, enabled)
         guard err == .success else {
             CGCancelDisplayConfiguration(config)
-            throw DisplayError.cgError(enabled ? "켜기" : "끄기", err)
+            throw DisplayError.cgError(enabled ? "디스플레이를 켜는" : "디스플레이를 끄는", err)
         }
         let done = CGCompleteDisplayConfiguration(config, .permanently)
-        guard done == .success else { throw DisplayError.cgError("구성 적용", done) }
+        guard done == .success else { throw DisplayError.cgError("설정을 적용하는", done) }
     }
 
     // MARK: - 해상도 / 위치 저장·복원
 
     private func saveLayout(for id: CGDirectDisplayID) {
-        guard let layout = layout(of: id) else { return }
+        guard var layout = layout(of: id) else { return }
+        layout.wasMain = CGMainDisplayID() == id
+        // 기준 모니터: 계속 켜져 있을 다른 모니터. 실제 모니터를, 그중에서도 주 디스플레이를 우선
+        let others = arrangedDisplayIDs().filter { $0 != id }
+        let main = CGMainDisplayID()
+        if let anchor = others.first(where: { $0 == main && !VirtualHiDPI.isVirtual($0) })
+            ?? others.first(where: { !VirtualHiDPI.isVirtual($0) }) ?? others.first {
+            let a = CGDisplayBounds(anchor).origin
+            layout.anchorKey = key(for: anchor)
+            layout.anchorDX = layout.originX - Int32(a.x)
+            layout.anchorDY = layout.originY - Int32(a.y)
+        }
         if let data = try? JSONEncoder().encode(layout) {
             defaults.set(data, forKey: layoutKeyPrefix + key(for: id))
         }
@@ -272,8 +341,35 @@ final class DisplayManager {
     }
 
     private func restoreLayout(_ saved: SavedLayout, to id: CGDirectDisplayID, retries: Int) {
-        if applyLayout(saved, to: id) || retries <= 0 { return }
+        // 기준 모니터가 지금 어디 있는지 보고 위치를 다시 계산 (재시도 사이에 배치가 바뀔 수 있으므로 매번)
+        let placed = applyLayout(resolvedOrigin(of: saved, for: id), to: id)
+        if (placed && restoreMainIfNeeded(saved, id)) || retries <= 0 { return }
         scheduleRetry { [weak self] in self?.restoreLayout(saved, to: id, retries: retries - 1) }
+    }
+
+    /// 꺼 둔 디스플레이가 다시 켜지면 놓일 자리와 해상도 (메뉴 배치도용). 저장된 게 없으면 nil
+    func restoredFrame(for id: CGDirectDisplayID) -> (frame: CGRect, width: Int, height: Int, refresh: Double)? {
+        guard var saved = savedLayout(for: id) else { return nil }
+        if let pref = Resolution.shared.preferred(for: id) { saved = saved.withMode(of: pref) }
+        let r = resolvedOrigin(of: saved, for: id)
+        let frame = CGRect(x: CGFloat(r.originX), y: CGFloat(r.originY), width: CGFloat(r.width), height: CGFloat(r.height))
+        return (frame, r.width, r.height, r.refresh)
+    }
+
+    /// 기준 모니터가 켜져 있으면 그 모니터에서 같은 거리만큼 떨어진 위치, 없으면 저장된 화면 좌표 그대로
+    private func resolvedOrigin(of saved: SavedLayout, for id: CGDirectDisplayID) -> SavedLayout {
+        guard let anchorKey = saved.anchorKey, let dx = saved.anchorDX, let dy = saved.anchorDY,
+              let anchor = arrangedDisplayIDs().first(where: { $0 != id && key(for: $0) == anchorKey })
+        else { return saved }
+        let a = CGDisplayBounds(anchor).origin
+        return saved.withOrigin(x: Int32(a.x) + dx, y: Int32(a.y) + dy)
+    }
+
+    /// 끄기 전에 주 디스플레이였으면 다시 주 디스플레이로. 끝났으면 true
+    private func restoreMainIfNeeded(_ saved: SavedLayout, _ id: CGDirectDisplayID) -> Bool {
+        guard saved.wasMain == true, CGMainDisplayID() != id else { return true }
+        do { try setMain(id) } catch { return false }
+        return CGMainDisplayID() == id
     }
 
     private func layout(of id: CGDirectDisplayID) -> SavedLayout? {

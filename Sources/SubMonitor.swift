@@ -1,7 +1,8 @@
 import CoreGraphics
 import Foundation
 
-/// "서브모니터"로 지정된 디스플레이와 현재 모드(듀얼/메인만)를 기억한다.
+/// ⌃⌥⌘M으로 끄고 켤 모니터("끌 모니터")와 현재 모드(모두 켬/그 모니터 끔)를 기억한다.
+/// 주 디스플레이도 지정할 수 있음: 끄면 macOS가 남은 모니터를 주 디스플레이로 삼고, 다시 켜면 주 디스플레이로 되돌림
 final class SubMonitor {
     static let shared = SubMonitor()
 
@@ -17,7 +18,7 @@ final class SubMonitor {
         set { defaults.set(newValue.map { NSNumber(value: $0) }, forKey: "sub.lastID") }
     }
     private(set) var name: String {
-        get { defaults.string(forKey: "sub.name") ?? "서브모니터" }
+        get { defaults.string(forKey: "sub.name") ?? "보조 모니터" }
         set { defaults.set(newValue, forKey: "sub.name") }
     }
 
@@ -36,7 +37,6 @@ final class SubMonitor {
     /// 사용자가 다른 모니터를 서브로 지정. 이전 서브가 꺼져 있으면 먼저 다시 켜고 듀얼 모드로 둠
     /// (그냥 바꾸면 이전 서브는 꺼진 채 남고, 잠자기에서 깰 때 새 서브가 갑자기 꺼짐)
     func switchTo(_ display: DisplayInfo) throws {
-        guard display.id != CGMainDisplayID() else { throw DisplayError.mainAsSub }
         // ID는 다른 모니터가 물려받을 수 있으므로 식별자까지 같아야 이미 지정된 것으로 봄
         guard display.id != resolveID() || display.identity != identity else { return }
         let errors = dm.enableAll()

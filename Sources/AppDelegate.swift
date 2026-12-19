@@ -9,7 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let hidpi = VirtualHiDPI.shared
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         markSystemChange() // 로그인 직후엔 macOS가 아직 해상도를 정리 중일 수 있음
 
         HotKeys.shared.register(keyCode: kVK_ANSI_M) { [weak self] in self?.toggleMode() }
+        HotKeys.shared.register(keyCode: kVK_ANSI_P) { [weak self] in self?.makeCursorDisplayMain() }
         HotKeys.shared.register(keyCode: kVK_ANSI_L) { [weak self] in self?.sleepDisplays() }
         HotKeys.shared.register(keyCode: kVK_ANSI_R) { [weak self] in self?.emergencyRestore() }
 
@@ -47,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         scheduleEnsureHiDPI(after: 2)
         scheduleHiDPIOffer(after: 4)
+        WallpaperCache.shared.preload() // 메뉴 배치도에 쓸 배경화면 축소본
         updateIcon()
     }
 
@@ -93,10 +95,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 scheduleEnsureHiDPI(after: 1)
             }
         } catch {
+            let wantedOff = sub.wantsMainOnly
             sub.wantsMainOnly = sub.isActive == false
-            showError("\(error)")
+            showAlert(wantedOff ? "디스플레이를 끄지 못했습니다" : "디스플레이를 켜지 못했습니다", "\(error)")
         }
         updateIcon()
+    }
+
+    /// 커서가 있는 모니터를 주 디스플레이로 (이미 주 디스플레이면 다음 모니터로)
+    private func makeCursorDisplayMain() {
+        guard let target = dm.displayToMakeMain() else { NSSound.beep(); return }
+        setMain(target)
+    }
+
+    private func setMain(_ id: CGDirectDisplayID) {
+        markSystemChange()
+        do { try dm.setMain(id) } catch { showAlert("주 디스플레이를 바꾸지 못했습니다", "\(error)") }
+        updateIcon()
+    }
+
+    /// 메뉴의 "끄기": 그 모니터를 ⌃⌥⌘M으로 끄고 켤 모니터로 삼고 끔 (한 번에 한 대만 꺼 둘 수 있음)
+    private func turnOff(_ id: CGDirectDisplayID) {
+        guard let d = dm.onlineDisplays().first(where: { $0.id == id }) else { return }
+        markSystemChange()
+        do { try sub.switchTo(d) } catch { showAlert("디스플레이를 끄지 못했습니다", "\(error)"); updateIcon(); return }
+        sub.wantsMainOnly = true
+        applyWantedMode()
     }
 
     private func sleepDisplays() {
@@ -117,7 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sub.wantsMainOnly = false
         let errors = dm.enableAll()
         if !sub.isActive { try? sub.turnOn() }
-        if !errors.isEmpty { showError(errors.joined(separator: "\n")) }
+        if !errors.isEmpty { showAlert("일부 디스플레이를 다시 켜지 못했습니다", errors.joined(separator: "\n")) }
         updateIcon()
     }
 
@@ -182,6 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         knownActive = now
+        WallpaperCache.shared.preload()
         if !screensAsleep && Date() >= systemChangeUntil { scheduleAdoption() }
         if !screensAsleep { scheduleEnsureHiDPI(after: 1.5) }
         updateIcon()
@@ -240,12 +265,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let alert = NSAlert()
         alert.messageText = "\(name)에 HiDPI 해상도가 없습니다"
         alert.informativeText = """
-        이 모니터용 HiDPI 설정 파일을 설치하면 2048×1152 HiDPI처럼 선명한 해상도를 쓸 수 있습니다. \
-        설치에는 관리자 암호가 필요하고, 설치 후 모니터를 잠깐 껐다 켭니다.
+        HiDPI 설정 파일을 설치하면 2048×1152 HiDPI처럼 선명한 해상도를 쓸 수 있습니다. \
+        설치하려면 관리자 암호가 필요하며, 설치가 끝나면 이 디스플레이를 잠깐 껐다 켭니다.
         """
         alert.addButton(withTitle: "설치")
         alert.addButton(withTitle: "나중에")
-        alert.addButton(withTitle: "이 모니터는 묻지 않음")
+        alert.addButton(withTitle: "다시 묻지 않음")
         switch alert.runModal() {
         case .alertFirstButtonReturn: installHiDPI(for: id)
         case .alertThirdButtonReturn: neverOfferHiDPI.insert(Self.overrideKey(id))
@@ -267,7 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.installingHiDPI = false
             case let .failure(error):
                 self.installingHiDPI = false
-                self.showError("HiDPI 설정 파일 \(error)")
+                self.showAlert("HiDPI 설정 파일을 설치하지 못했습니다", "\(error)")
             }
         }
     }
@@ -279,7 +304,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             guard ok else {
                 self.installingHiDPI = false
-                self.showError("설정 파일은 설치했습니다. 켜진 화면이 이 모니터뿐이라 자동으로 다시 연결할 수 없으니, 케이블을 뺐다 꽂아 주세요.")
+                self.showAlert("케이블을 다시 연결해 주세요",
+                               "HiDPI 설정 파일은 설치했습니다. 켜진 디스플레이가 이것 하나뿐이라 자동으로 다시 연결할 수 없습니다. 케이블을 뺐다 꽂으면 적용됩니다.")
                 return
             }
             // 다시 붙은 직후엔 모드 목록이 덜 채워졌을 수 있어 잠시 기다림
@@ -287,11 +313,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.installingHiDPI = false
                 self.markSystemChange()
                 guard HiDPIOverride.hasUsableHiDPI(id), let mode = HiDPIOverride.defaultHiDPIMode(for: id) else {
-                    self.showError("설정 파일을 넣고 다시 연결했지만 HiDPI 해상도가 생기지 않았습니다. 메뉴의 \"HiDPI 가상 디스플레이\"를 켜면 미러링 방식으로 HiDPI를 쓸 수 있습니다.")
+                    self.showAlert("HiDPI 해상도가 생기지 않았습니다",
+                                   "설정 파일을 넣고 다시 연결했지만 HiDPI 해상도가 보이지 않습니다. 메뉴에서 \"HiDPI 가상 디스플레이\"를 켜면 미러링 방식으로 HiDPI를 쓸 수 있습니다.")
                     return
                 }
                 if !Resolution.shared.choose(ResolutionOption(mode: mode), on: id) {
-                    self.showError("HiDPI 해상도 적용 실패: \(ResolutionOption(mode: mode).title)")
+                    self.showAlert("HiDPI 해상도를 적용하지 못했습니다", ResolutionOption(mode: mode).title)
                 }
                 self.updateIcon()
             }
@@ -306,93 +333,169 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - 메뉴
 
     private func updateIcon() {
-        let mainOnly = !sub.isActive
-        let symbol = mainOnly ? "display" : "display.2"
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: mainOnly ? "메인만" : "듀얼")
-        image?.isTemplate = true
+        let tiles = DisplayTiles.current()
+        let image = StatusIcon.image(for: tiles)
+        var parts: [String] = []
+        if let main = tiles.first(where: { $0.isOn && $0.isMain }) { parts.append("주 디스플레이: \(main.name)") }
+        if let off = tiles.first(where: { !$0.isOn }) { parts.append("\(off.name) 꺼짐") }
+        let status = parts.joined(separator: " · ")
+        image?.accessibilityDescription = "MonitorSwitch, " + status
         statusItem.button?.image = image
-        statusItem.button?.toolTip = mainOnly ? "MonitorSwitch: 메인만" : "MonitorSwitch: 듀얼"
+        statusItem.button?.toolTip = "MonitorSwitch\n" + status
+    }
+
+    private func symbol(_ name: String) -> NSImage? {
+        NSImage(systemSymbolName: name, accessibilityDescription: nil)
+    }
+
+    /// macOS 14.4부터 메뉴 항목 아래에 작은 설명 줄을 붙일 수 있음. 그 전에는 툴팁으로
+    private func setSubtitle(_ item: NSMenuItem, _ text: String) {
+        if #available(macOS 14.4, *) { item.subtitle = text } else { item.toolTip = text }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let active = sub.isActive
+        let tiles = DisplayTiles.current()
+        let onCount = tiles.filter(\.isOn).count
+        let subOn = sub.isActive
 
-        let header = NSMenuItem(title: active ? "현재: 듀얼 모니터" : "현재: 메인만 (\(sub.name) 꺼짐)", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
+        // 1. 배치도: 보고 바로 클릭해서 주 디스플레이를 바꿈
+        let mapItem = NSMenuItem()
+        mapItem.view = DisplayMapView(tiles: tiles) { [weak self] tile in self?.selectTile(tile) }
+        menu.addItem(mapItem)
+        menu.addItem(.separator())
+
+        // 2. 자주 쓰는 동작 (단축키와 같음)
+        let swap = item("주 디스플레이 바꾸기", #selector(menuCursorMain), key: "p")
+        setSubtitle(swap, "커서가 있는 화면으로 바꿉니다")
+        swap.image = symbol("rectangle.2.swap")
+        if onCount < 2 { swap.action = nil }
+        menu.addItem(swap)
+
+        let toggle = item(subOn ? "\(sub.name) 끄기" : "\(sub.name) 켜기", #selector(menuToggle), key: "m")
+        if subOn && onCount < 2 { toggle.action = nil } // 켜진 디스플레이가 하나뿐이면 끌 수 없음
+        toggle.image = symbol("power")
+        menu.addItem(toggle)
+
+        let sleep = item("디스플레이 잠자기", #selector(menuSleep), key: "l")
+        setSubtitle(sleep, "마우스나 키보드를 쓰면 다시 켜집니다")
+        sleep.image = symbol("moon")
+        menu.addItem(sleep)
+
+        // 3. 디스플레이별 설정
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "디스플레이"))
+        for tile in tiles { menu.addItem(displayItem(tile, canTurnOff: onCount > 1)) }
+
+        // 4. 알림이 필요한 것 (있을 때만)
+        var warnings: [NSMenuItem] = []
         if !dm.isAvailable {
-            let warn = NSMenuItem(title: "⚠︎ 디스플레이 제어 API 없음", action: nil, keyEquivalent: "")
-            warn.isEnabled = false
-            menu.addItem(warn)
+            let warn = NSMenuItem(title: "디스플레이를 끄고 켤 수 없음", action: nil, keyEquivalent: "")
+            setSubtitle(warn, "macOS 업데이트로 내부 기능이 바뀌었을 수 있습니다")
+            warn.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "경고")
+            warnings.append(warn)
         }
         for id in HiDPIOverride.displaysNeedingHiDPI() {
             let name = DisplayManager.name(for: id)
-            let title = HiDPIOverride.isInstalled(for: id)
-                ? "⚠︎ HiDPI 적용하려면 다시 연결 – \(name)"
-                : "⚠︎ HiDPI 설정 설치… – \(name)"
-            let mi = item(title, #selector(menuInstallHiDPI(_:)))
+            let installed = HiDPIOverride.isInstalled(for: id)
+            let mi = item(installed ? "HiDPI 적용하기" : "HiDPI 설정 설치…", #selector(menuInstallHiDPI(_:)))
+            setSubtitle(mi, installed ? "\(name) · 다시 연결해서 적용합니다" : "\(name)에 선명한 HiDPI 해상도가 없습니다")
+            mi.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "경고")
             mi.representedObject = NSNumber(value: id)
-            menu.addItem(mi)
+            warnings.append(mi)
         }
+        if !warnings.isEmpty {
+            menu.addItem(.separator())
+            warnings.forEach(menu.addItem)
+        }
+
+        // 5. 앱 설정
         menu.addItem(.separator())
-
-        menu.addItem(item(active ? "메인만 쓰기" : "듀얼로 전환", #selector(menuToggle), key: "m"))
-        menu.addItem(item("지금 화면 끄기", #selector(menuSleep), key: "l"))
-
-        menu.addItem(.separator())
-
-        for d in dm.onlineDisplays() where d.isActive {
-            let res = NSMenuItem(title: "해상도 – \(d.name)", action: nil, keyEquivalent: "")
-            let resMenu = NSMenu()
-            for opt in Resolution.shared.options(for: d.id) {
-                let mi = NSMenuItem(title: opt.title, action: #selector(menuResolution(_:)), keyEquivalent: "")
-                mi.target = self
-                mi.representedObject = ResolutionChoice(id: d.id, option: opt)
-                mi.state = Resolution.shared.isCurrent(opt, on: d.id) ? .on : .off
-                resMenu.addItem(mi)
-            }
-            res.submenu = resMenu
-            menu.addItem(res)
-        }
-
-        menu.addItem(.separator())
-
-        let pick = NSMenuItem(title: "서브모니터 지정", action: nil, keyEquivalent: "")
-        let pickMenu = NSMenu()
-        let currentID = sub.resolveID()
-        for d in dm.onlineDisplays() where !VirtualHiDPI.isVirtual(d.id)
-            && (d.isActive || CGDisplayMirrorsDisplay(d.id) != kCGNullDirectDisplay) {
-            let name = d.isActive ? d.name : sub.name
-            let title = name + (d.isMain ? "  (주 디스플레이)" : "")
-            // 주 디스플레이는 서브로 쓸 수 없으므로 흐리게 표시만 함
-            let mi = NSMenuItem(title: title, action: d.isMain ? nil : #selector(menuChoose(_:)), keyEquivalent: "")
-            mi.target = self
-            mi.representedObject = NSNumber(value: d.id)
-            mi.state = d.id == currentID ? .on : .off
-            pickMenu.addItem(mi)
-        }
-        if !active {
-            let mi = NSMenuItem(title: "\(sub.name) (꺼짐)", action: nil, keyEquivalent: "")
-            mi.state = .on
-            mi.isEnabled = false
-            pickMenu.addItem(mi)
-        }
-        pick.submenu = pickMenu
-        menu.addItem(pick)
-
-        let hidpiItem = item("HiDPI 가상 디스플레이 (\(sub.name))", #selector(menuHiDPI))
+        let hidpiItem = item("HiDPI 가상 디스플레이", #selector(menuHiDPI))
         hidpiItem.state = hidpi.isEnabled ? .on : .off
-        hidpiItem.toolTip = "해상도 2배 가상 디스플레이를 만들고 서브모니터를 그 미러로 씀. 앱을 종료하면 원래 해상도로 돌아감"
+        setSubtitle(hidpiItem, "\(sub.name)에 미러링 방식으로 적용")
+        hidpiItem.toolTip = "해상도 2배 가상 디스플레이를 만들고 그 화면을 미러링합니다. HiDPI 설정 파일이 안 먹히는 모니터용이며, 앱을 종료하면 원래대로 돌아갑니다."
         menu.addItem(hidpiItem)
 
-        let login = item("로그인 시 자동 실행", #selector(menuLogin))
+        let login = item("로그인 시 열기", #selector(menuLogin))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(login)
 
-        menu.addItem(item("모든 디스플레이 다시 켜기", #selector(menuRestore), key: "r"))
+        let restore = item("모든 디스플레이 다시 켜기", #selector(menuRestore), key: "r")
+        setSubtitle(restore, "화면이 돌아오지 않을 때 기본 상태로 되돌립니다")
+        restore.image = symbol("arrow.counterclockwise")
+        menu.addItem(restore)
+
         menu.addItem(.separator())
-        menu.addItem(item("종료", #selector(menuQuit)))
+        let quit = NSMenuItem(title: "MonitorSwitch 종료", action: #selector(menuQuit), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+    }
+
+    /// 디스플레이 하나의 항목과 하위 메뉴 (주 디스플레이로 설정 / 끄기 / 해상도 / ⌃⌥⌘M 대상)
+    private func displayItem(_ tile: DisplayTile, canTurnOff: Bool) -> NSMenuItem {
+        let entry = NSMenuItem(title: tile.name, action: nil, keyEquivalent: "")
+        entry.image = symbol(tile.isOn ? "display" : "power")
+        setSubtitle(entry, tile.summary)
+        let sm = NSMenu()
+
+        guard tile.isOn else {
+            sm.addItem(item("켜기", #selector(menuToggle)))
+            entry.submenu = sm
+            return entry
+        }
+        let ref = DisplayRef(shown: tile.id, physical: tile.physical)
+
+        let mainItem = NSMenuItem(title: "주 디스플레이로 설정", action: tile.isMain ? nil : #selector(menuSetMain(_:)), keyEquivalent: "")
+        mainItem.target = self
+        mainItem.representedObject = ref
+        mainItem.state = tile.isMain ? .on : .off
+        mainItem.image = symbol("menubar.rectangle")
+        sm.addItem(mainItem)
+
+        let offItem = NSMenuItem(title: "끄기", action: canTurnOff && tile.physical != nil ? #selector(menuTurnOff(_:)) : nil, keyEquivalent: "")
+        offItem.target = self
+        offItem.representedObject = ref
+        offItem.image = symbol("power")
+        sm.addItem(offItem)
+
+        sm.addItem(.separator())
+        sm.addItem(.sectionHeader(title: "해상도"))
+        for opt in Resolution.shared.options(for: tile.id) {
+            let mi = NSMenuItem(title: opt.title, action: #selector(menuResolution(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = ResolutionChoice(id: tile.id, option: opt)
+            mi.state = Resolution.shared.isCurrent(opt, on: tile.id) ? .on : .off
+            sm.addItem(mi)
+        }
+
+        sm.addItem(.separator())
+        let pickItem = NSMenuItem(title: "⌃⌥⌘M으로 끄고 켜기", action: tile.physical == nil ? nil : #selector(menuChoose(_:)), keyEquivalent: "")
+        pickItem.target = self
+        pickItem.representedObject = ref
+        pickItem.state = tile.physical != nil && tile.physical == sub.resolveID() ? .on : .off
+        setSubtitle(pickItem, "단축키로 끄고 켤 디스플레이로 지정")
+        pickItem.image = symbol("keyboard")
+        sm.addItem(pickItem)
+
+        entry.submenu = sm
+        return entry
+    }
+
+    /// 배치도에서 클릭: 꺼진 디스플레이는 켜고, 켜진 디스플레이는 주 디스플레이로
+    private func selectTile(_ tile: DisplayTile) {
+        if !tile.isOn {
+            if !sub.isActive { toggleMode() }
+        } else if !tile.isMain {
+            setMain(tile.id)
+        }
+    }
+
+    /// 메뉴 항목이 가리키는 디스플레이. 가상 HiDPI 디스플레이는 그 미러로 쓰는 실제 모니터를 대신함
+    private final class DisplayRef: NSObject {
+        let shown: CGDirectDisplayID   // 화면에 보이는 디스플레이 (주 디스플레이·해상도 대상)
+        let physical: CGDirectDisplayID? // 실제 모니터 (끄기·⌃⌥⌘M 대상 지정)
+        init(shown: CGDirectDisplayID, physical: CGDirectDisplayID?) { self.shown = shown; self.physical = physical }
     }
 
     private func item(_ title: String, _ action: Selector, key: String? = nil) -> NSMenuItem {
@@ -403,6 +506,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func menuToggle() { toggleMode() }
+    @objc private func menuCursorMain() { makeCursorDisplayMain() }
+
+    @objc private func menuSetMain(_ sender: NSMenuItem) {
+        guard let ref = sender.representedObject as? DisplayRef else { return }
+        setMain(ref.shown)
+    }
+
+    @objc private func menuTurnOff(_ sender: NSMenuItem) {
+        guard let ref = sender.representedObject as? DisplayRef, let physical = ref.physical else { return }
+        turnOff(physical)
+    }
+
     @objc private func menuSleep() { sleepDisplays() }
     @objc private func menuRestore() { emergencyRestore() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
@@ -410,16 +525,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func menuResolution(_ sender: NSMenuItem) {
         guard let choice = sender.representedObject as? ResolutionChoice else { return }
         if !Resolution.shared.choose(choice.option, on: choice.id) {
-            showError("해상도 변경 실패: \(choice.option.title)")
+            showAlert("해상도를 바꾸지 못했습니다", choice.option.title)
         }
     }
 
     @objc private func menuChoose(_ sender: NSMenuItem) {
-        guard let num = sender.representedObject as? NSNumber,
-              let d = dm.onlineDisplays().first(where: { $0.id == num.uint32Value }) else { return }
-        markSystemChange() // 이전 서브가 다시 켜지면서 생기는 해상도 변화는 선호값으로 삼지 않음
-        do { try sub.switchTo(d) } catch { showError("\(error)") }
-        scheduleEnsureHiDPI(after: 0) // 이전 서브에 붙어 있던 가상 디스플레이를 새 서브로 옮김
+        guard let ref = sender.representedObject as? DisplayRef, let physical = ref.physical,
+              let d = dm.onlineDisplays().first(where: { $0.id == physical }) else { return }
+        markSystemChange() // 이전 대상이 다시 켜지면서 생기는 해상도 변화는 선호값으로 삼지 않음
+        do { try sub.switchTo(d) } catch { showAlert("⌃⌥⌘M 대상을 바꾸지 못했습니다", "\(error)") }
+        scheduleEnsureHiDPI(after: 0) // 이전 대상에 붙어 있던 가상 디스플레이를 새 대상으로 옮김
         updateIcon()
     }
 
@@ -436,15 +551,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try SMAppService.mainApp.register()
             }
         } catch {
-            showError("자동 실행 설정 실패: \(error.localizedDescription)")
+            showAlert("로그인 시 열기를 설정하지 못했습니다", error.localizedDescription)
         }
     }
 
-    private func showError(_ message: String) {
+    private func showAlert(_ title: String, _ detail: String = "") {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "MonitorSwitch"
-        alert.informativeText = message
+        alert.messageText = title
+        alert.informativeText = detail
         alert.runModal()
     }
 }
